@@ -1,0 +1,5 @@
+# dsh-wide-read bundle patch: insert the (host half) plugin row.
+# The host half is a no-op; the client half injects the widening stylesheet.
+- insert:
+    - id: dsh-wide-read
+      name: 'dsh-wide-read'
