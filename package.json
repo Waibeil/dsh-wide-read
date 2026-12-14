@@ -1,6 +1,6 @@
 {
   "name": "dsh-wide-read",
-  "version": "0.2.0",
+  "version": "2.1.0",
   "description": "Make the DeepSeek Harness transcript use the full width of the conversation column. Client-only: no tools, no model cost, no session-log writes.",
   "type": "module",
   "license": "MIT",
@@ -32,7 +32,10 @@
     },
     "client": {
       "platform": "web",
-      "immediately": true
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-slots"
+      ]
     }
   }
 }

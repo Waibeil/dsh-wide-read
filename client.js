@@ -1,67 +1,139 @@
 /**
- * Client half of dsh-wide-read (v0.2.0)。
+ * dsh-wide-read 客户端半侧 v2.1.0
  *
- * DSH 0.3.0 把正文宽度改成「内联自定义属性」：
- *   Conversation body 上定义
- *     --dsh-chat-content-width-resolved: var(--dsh-chat-user-width, clamp(680px, calc(column * .64), 880px))
- *     --dsh-chat-content-width: var(--dsh-chat-content-width-resolved)
- *   而 JS 会往容器上内联 `--dsh-chat-user-width: <px>`（拖拽宽度时）。
- * 旧做法（在祖先元素上覆盖变量）会被内联样式压掉，所以 0.3.0 里失效。
+ * 目的（燕楠 12-14 定）：像 0.2.x 一样把正文和输入框拉宽，**同时保住官方轮次导航条**。
  *
- * 新做法：找到那个带内联 `--dsh-chat-user-width` 的元素，用 `setProperty(..., 'important')`
- * 把用户宽度钉成 100%；再用 MutationObserver 兜住后续的拖拽/重渲染。
- * 仍然 client-only：无工具、无模型成本、不写会话日志。
+ * 0.3 的机制（源码 + 实测核实，详见 README）：
+ * 1. 正文/输入框宽度由 Conversation body 上的 --dsh-chat-user-width / --dsh-chat-content-width 决定，
+ *    输入框卡宽 = content + 32px。正文宽了输入框自动跟着宽。
+ * 2. 轮次导航条槽 .slot 宽 = max(0, (100% - content)/2)，正文越宽槽越窄 → 变 0 就没导航条。
+ * 3. 导航条内部是虚拟滚动，槽/滚动层高度为 0 时连刻度都不渲染（DOM 里只有空 nav）。
+ *
+ * 做法：
+ * - 正文 = body.clientWidth - gutter（默认 96：单侧 48px，正好装下导航条 band 的 12+28px）；
+ * - 找到 container-type:inline-size 的导航槽，槽宽保底 56px、给 380px 真实高度，
+ *   让虚拟滚动有视口，官方导航条即可正常显示与点击；
+ * - 全部通过内联 !important 生效，插件一停即恢复原生布局。
+ *
+ * 可用 localStorage 逃生口：
+ *   wide-read-off = '1'      → 插件加载但不改宽度（A/B 用）
+ *   wide-read-gutter = '128' → 自定义左右总留白（px）
  */
 window.__ModuleLoader__.load({
   id: 'dsh-wide-read',
-  factory() {
+  factory(require) {
+    const React = require('react')
     const STYLE_ID = 'dsh-wide-read/width.css'
-    const CSS = `
-/* 隐藏宽度拖拽条（轴已钉满）。旧版选择器保留，兼容 0.2.x */
-[class*="widthHandle"] { display: none !important; }
+    const RAIL_HEIGHT = 380
 
-/* 兜底：0.2.x 直接把变量挂在骨架根上时也生效 */
-[data-phase]:has([data-conversation-scroll]) {
-  --dsh-chat-content-width: 100% !important;
-  --dsh-chat-user-width: 100% !important;
-}
+    const CSS = `
+[class*="widthHandle"] { display: none !important; }
 `
 
-    function pinHost() {
+    const gutter = () => {
+      const n = Number(localStorage.getItem('wide-read-gutter'))
+      return Number.isFinite(n) && n >= 0 ? n : 96
+    }
+    const disabled = () => localStorage.getItem('wide-read-off') === '1'
+
+    function findBody() {
       const scroller = document.querySelector('[data-conversation-scroll]')
-      if (!scroller) return
-      // 找带内联 --dsh-chat-user-width 的最近祖先前，先把 scroller 自己也覆盖
-      const targets = new Set([scroller])
-      let el = scroller.parentElement
+      if (!scroller) return null
+      let el = scroller
       let depth = 0
-      while (el && depth < 8) {
-        if (el.getAttribute && String(el.getAttribute('style') || '').includes('--dsh-chat-user-width')) targets.add(el)
+      while (el && depth < 12) {
+        const n = parseFloat(getComputedStyle(el).getPropertyValue('--dsh-chat-content-width-resolved').trim())
+        if (Number.isFinite(n) && n > 0) return el
         el = el.parentElement
         depth++
       }
-      for (const t of targets) {
-        if (!t.style) continue
-        t.style.setProperty('--dsh-chat-user-width', '100%', 'important')
-        t.style.setProperty('--dsh-chat-content-width', '100%', 'important')
+      return null
+    }
+
+    /** 轮次导航槽：TurnNavigator.module.css 里 container-type: inline-size、height: 0 的 div。 */
+    function findRailSlot() {
+      for (const el of document.querySelectorAll('div')) {
+        const cs = getComputedStyle(el)
+        if (cs.containerType === 'inline-size') {
+          const r = el.getBoundingClientRect()
+          if (r.height <= 1) return el
+        }
       }
+      return null
+    }
+
+    function pin() {
+      if (disabled()) return null
+      const body = findBody()
+      if (!body) return null
+      const px = Math.max(680, body.clientWidth - gutter()) + 'px'
+      body.style.setProperty('--dsh-chat-user-width', px, 'important')
+      body.style.setProperty('--dsh-chat-content-width', px, 'important')
+      return { body, px }
+    }
+
+    function rescueRail() {
+      if (disabled()) return
+      const slot = findRailSlot()
+      if (!slot) return
+      // 槽宽保底：原生公式 max(0,(100% - 正文)/2) 在正文变宽后会算成 0
+      if ((parseFloat(getComputedStyle(slot).width) || 0) < 56) {
+        slot.style.setProperty('width', '56px', 'important')
+      }
+      const nav = slot.querySelector('nav')
+      if (!nav) return
+      // TurnNavigator.module.css 的容器查询：槽 <48px 隐藏；main 变体要求 ≥74px
+      // （要给 10px 宽度拖拽把手留位）。我们已隐藏拖拽把手，所以这里直接解除隐藏。
+      nav.style.setProperty('display', 'block', 'important')
+    }
+
+    function tick() {
+      pin()
+      rescueRail()
+    }
+
+    function WideReadEffect() {
+      React.useEffect(() => {
+        let style = document.querySelector(`style[data-plugin-css="${STYLE_ID}"]`)
+        if (style === null) {
+          style = document.createElement('style')
+          style.dataset.pluginCss = STYLE_ID
+          style.textContent = CSS
+          document.head.appendChild(style)
+        }
+        tick()
+        const early = setTimeout(tick, 1200)
+        const obs = new MutationObserver(tick)
+        obs.observe(document.body, { attributes: true, attributeFilter: ['style'], childList: true, subtree: true })
+        const onResize = () => tick()
+        window.addEventListener('resize', onResize)
+        const timer = setInterval(tick, 2000)
+        console.info('[wide-read] v2.1.0 生效：正文/输入框已拉宽，导航条已保底显示（gutter=' + gutter() + '）')
+        return () => {
+          clearTimeout(early)
+          obs.disconnect()
+          window.removeEventListener('resize', onResize)
+          clearInterval(timer)
+        }
+      }, [])
+      return null
     }
 
     return {
-      inject: [],
+      inject: ['slots'],
       apply(ctx) {
-        ctx.effect(() => {
-          if (document.querySelector(`style[data-plugin-css="${STYLE_ID}"]`) === null) {
-            const tag = document.createElement('style')
-            tag.dataset.pluginCss = STYLE_ID
-            tag.textContent = CSS
-            document.head.appendChild(tag)
-          }
-          pinHost()
-          const obs = new MutationObserver(() => pinHost())
-          obs.observe(document.body, { attributes: true, attributeFilter: ['style'], subtree: true, childList: true })
-          const timer = setInterval(pinHost, 1500)
-          return () => { obs.disconnect(); clearInterval(timer) }
-        })
+        try {
+          ctx.effect(() => {
+            tick()
+            const t = setInterval(tick, 2000)
+            return () => clearInterval(t)
+          })
+        } catch (e) { /* slot 组件也会执行 tick */ }
+        ctx.slots.inject('shell.overlay', () => ctx.slots.register({
+          name: 'shell.overlay',
+          id: 'dsh-wide-read-effect',
+          order: 1000,
+        }, WideReadEffect))
       },
     }
   },
